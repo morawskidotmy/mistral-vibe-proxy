@@ -19,10 +19,6 @@ use crate::handler::{build_client, AppState};
 use crate::models::ModelRegistry;
 use crate::vibe::VibeIdentity;
 
-/// Remote model catalog scraped daily by morawskidotmy/mistral-models.
-const DEFAULT_DISCOVERY_URL: &str =
-    "https://raw.githubusercontent.com/morawskidotmy/mistral-models/main/models.json";
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::registry()
@@ -62,13 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         vibe_identity.client_name
     );
     let state = Arc::new(AppState {
-        discovery_url: Some(
-            std::env::var("VIBE_PROXY_DISCOVERY_URL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| DEFAULT_DISCOVERY_URL.to_string()),
-        ),
-        discovery_cache: Mutex::new(None),
+        catalog_cache: Mutex::new(None),
         client: build_client(timeout),
         api_base,
         proxy_api_key,
