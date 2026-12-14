@@ -25,6 +25,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::cache::ResponseCache;
 use crate::key;
 use crate::models::{ModelRegistry, DEFAULT_MODEL_NAME};
 use crate::normalize;
@@ -81,6 +82,8 @@ pub struct AppState {
     /// Chat-completion request count per affinity id, for vibe's
     /// `main_call` / `secondary_call` attribution.
     pub call_counters: Mutex<HashMap<String, u32>>,
+    /// Optional exact-match response cache (disabled unless configured).
+    pub response_cache: Option<Arc<ResponseCache>>,
 }
 
 fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response {
@@ -137,8 +140,8 @@ fn map_request_model(models: &ModelRegistry, catalog: &[CatalogModel], body: &mu
     if let Some(obj) = body.as_object_mut() {
         match obj.get("model").and_then(|m| m.as_str()) {
             Some(model) if model != "vibe-default" => {
-                let resolved = resolve_catalog_model(catalog, model)
-                    .unwrap_or_else(|| models.resolve(model));
+                let resolved =
+                    resolve_catalog_model(catalog, model).unwrap_or_else(|| models.resolve(model));
                 if resolved != model {
                     obj.insert("model".to_string(), Value::String(resolved));
                 }
@@ -190,7 +193,8 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
             {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(bytes) = resp.bytes().await {
-                        if let Ok(Value::Object(ref obj)) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Ok(Value::Object(ref obj)) = serde_json::from_slice::<Value>(&bytes)
+                        {
                             if let Some(Value::Array(items)) = obj.get("data") {
                                 for item in items {
                                     if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
@@ -364,6 +368,7 @@ async fn forward(
         .map(|s| s.to_string())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
+    let mut cache_key: Option<[u8; 32]> = None;
     let body: axum::body::Bytes = if route.ends_with("/completions") {
         match parsed {
             Some(mut v) => {
@@ -371,6 +376,21 @@ async fn forward(
                 map_request_model(&state.models, &catalog_entries, &mut v);
                 if is_chat_completions {
                     normalize::sanitize_request(&mut v);
+                    // Exact-match cache lookup, keyed on the client's request
+                    // before Vibe's per-request metadata (random message id,
+                    // per-session call type) is stamped on.
+                    if let Some(cache) = state.response_cache.as_ref() {
+                        if let Some(key) = cache.key(&v) {
+                            if let Some(hit) = cache.get(&key) {
+                                info!(
+                                    "response cache: hit (model: {})",
+                                    model.as_deref().unwrap_or("-")
+                                );
+                                return hit.into_http();
+                            }
+                            cache_key = Some(key);
+                        }
+                    }
                     let call_type = match headers
                         .get(CALL_TYPE_HEADER)
                         .and_then(|v| v.to_str().ok())
@@ -542,6 +562,18 @@ async fn forward(
                 if let Ok(mut v) = serde_json::from_slice::<Value>(&body_bytes) {
                     normalize::normalize_completion(&mut v);
                     if let Ok(rewritten) = serde_json::to_vec(&v) {
+                        let rewritten = axum::body::Bytes::from(rewritten);
+                        if status.is_success() {
+                            if let (Some(cache), Some(key)) =
+                                (state.response_cache.as_ref(), cache_key)
+                            {
+                                cache.insert(
+                                    key,
+                                    upstream_headers.get(header::CONTENT_TYPE).cloned(),
+                                    rewritten.clone(),
+                                );
+                            }
+                        }
                         let mut resp2 = Response::builder().status(status);
                         {
                             let hm = resp2.headers_mut().unwrap();
@@ -587,12 +619,23 @@ async fn forward(
                 "server_error",
             );
         }
-        // Streaming: rewrite SSE lines on the fly so the stream stays live.
-        let stream = normalize::SseNormalizer::new(
-            upstream_resp
-                .bytes_stream()
-                .map(|r| r.map_err(std::io::Error::other)),
-        );
+        // Streaming: rewrite SSE lines on the fly so the stream stays live,
+        // buffering the relayed bytes for the cache when it is enabled.
+        let chunks = upstream_resp
+            .bytes_stream()
+            .map(|r| r.map_err(std::io::Error::other))
+            .boxed();
+        let normalizer = normalize::SseNormalizer::new(chunks);
+        let stream = match (state.response_cache.as_ref(), cache_key) {
+            (Some(cache), Some(key)) if status.is_success() => cache
+                .tee(
+                    normalizer,
+                    key,
+                    upstream_headers.get(header::CONTENT_TYPE).cloned(),
+                )
+                .boxed(),
+            _ => normalizer.boxed(),
+        };
         return response.body(Body::from_stream(stream)).unwrap();
     }
 

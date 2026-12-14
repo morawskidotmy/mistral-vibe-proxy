@@ -1406,6 +1406,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

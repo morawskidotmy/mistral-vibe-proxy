@@ -1,3 +1,4 @@
+mod cache;
 mod handler;
 mod key;
 mod models;
@@ -15,6 +16,7 @@ use axum::Router;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+use crate::cache::ResponseCache;
 use crate::handler::{build_client, AppState};
 use crate::models::ModelRegistry;
 use crate::vibe::VibeIdentity;
@@ -51,6 +53,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let model_registry = ModelRegistry::load();
     let vibe_identity = VibeIdentity::load();
+    let response_cache = ResponseCache::from_env();
+    match &response_cache {
+        Some(cache) => info!(
+            "response cache: on (ttl: {}s, max entries: {})",
+            cache.ttl().as_secs(),
+            cache.max_entries()
+        ),
+        None => info!("response cache: off (set VIBE_PROXY_CACHE_TTL to enable)"),
+    }
     info!(
         "vibe identity: {} (entrypoint: {}, client: {})",
         vibe_identity.user_agent(),
@@ -65,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         models: model_registry,
         vibe: vibe_identity,
         call_counters: Mutex::new(HashMap::new()),
+        response_cache,
     });
 
     info!(

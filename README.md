@@ -63,6 +63,42 @@ curl http://127.0.0.1:6933/v1/chat/completions \
 | `VIBE_PROXY_CLIENT_NAME` | `vibe_rs` | `metadata.client_name` (interactive CLI); `vibe_programmatic` in headless runs |
 | `VIBE_HOME` | `~/.vibe` | Vibe config directory (`.env`, `config.toml`) |
 | `MISTRAL_API_KEY` | unset | Overrides keyring/dotenv resolution |
+| `VIBE_PROXY_CACHE_TTL` | `0` (off) | Seconds to keep responses in the exact-match cache — branch `feat/response-cache` only |
+| `VIBE_PROXY_CACHE_MAX_ENTRIES` | `128` | Max cached responses (oldest evicted first, 2 MiB each, 32 MiB total) — branch `feat/response-cache` only |
+
+## Response cache (experimental, branch `feat/response-cache`)
+
+> This section describes the **`feat/response-cache`** branch. `main` forwards
+> every request upstream and has no cache.
+
+[PromptCache](https://github.com/skyndr/prompt-cache) suggests putting a
+semantic cache in front of the LLM. This proxy only implements the safe subset:
+a **byte-exact** response cache for `/v1/chat/completions`.
+Set `VIBE_PROXY_CACHE_TTL=300` to enable it; unset (or `0`) leaves forwarding
+unchanged.
+
+- The key is the SHA-256 of the request's canonical JSON **before** Vibe's
+  metadata is added (that block contains a random `message_id` and a
+  per-session `call_type`), so every message, tool schema and sampling
+  parameter still participates. Identical request → same key.
+- Only deterministic requests are cached: `temperature` must be absent or `0`,
+  and `n` absent or `1`. Requests with `temperature > 0` always hit upstream.
+- A hit replays the response the proxy would have sent: the normalized JSON
+  body, or the normalized SSE stream byte-for-byte, marked with
+  `x-vibe-cache: hit`. Upstream is not called.
+- Cached entries are in memory only, capped at 128 entries / 2 MiB per entry /
+  32 MiB total, and dropped after the TTL. Cache hits are global across
+  sessions (the cache is not a tenant or auth boundary); leave it off on a
+  shared deployment.
+- Streaming responses are buffered as they are relayed and stored only when the
+  stream completes; a dropped or oversized stream is not cached.
+
+Semantic (near-match) caching is deliberately not implemented: coding-agent
+requests embed close together while differing in the details that matter (file
+paths, error output, tool results), and replaying an old completion or tool call
+would make the agent act on stale context. It would also add an embedding call
+per request, which costs more than the rare exact duplicate it could avoid.
+Prompt-prefix reuse is already handled upstream via `x-affinity`.
 
 ## Credits
 
